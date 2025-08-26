@@ -1,0 +1,1267 @@
+#include "../include/core/CServer.h"
+#include "../include/utils/Constants.h"
+#include "../include/core/LogicSystem.h"
+#include "../include/thread/ThreadPool.h"
+#include "../include/core/MsgHandler.h" // 引入新的消息处理模块
+#include <iostream>
+#include <string>
+#include <boost/asio.hpp>
+
+int main() {
+    try {
+        // 1. 创建业务逻辑系统
+        LogicSystem logic_system;
+        
+        // 2. 注册所有消息处理器
+        MsgHandler::RegisterHandlers(logic_system);
+        std::cout << "Message handlers registered." << std::endl;
+
+        // 3. 启动业务逻辑线程池
+        unsigned int thread_count = std::thread::hardware_concurrency();
+        if (thread_count == 0) {
+            thread_count = 2; // 备用值
+        }
+        ThreadPool::getInstance().Start(thread_count, &logic_system);
+        std::cout << "Logic thread pool started with " << thread_count << " threads." << std::endl;
+
+        // 4. 创建Boost.Asio的核心I/O对象
+        boost::asio::io_context io_context;
+
+        // 5. 创建CServer服务器对象
+        CServer server(io_context, SERVER_PORT);
+
+        // 6. 启动服务器心跳检测
+        server.StartHeartbeatCheck();
+
+        // 7. 启动服务器的事件循环
+        io_context.run();
+
+    } catch (const std::exception& e) {
+        // 捕获并打印所有标准异常
+        std::cerr << "Exception: " << e.what() << std::endl;
+    }
+
+    return 0;
+}
+#pragma once
+#include <boost/asio.hpp>
+#include <memory>
+#include <string>
+#include <map>
+#include <mutex>
+#include "CSession.h"
+
+using namespace boost::asio;
+using ip::tcp;
+
+class CServer
+{
+public:
+    /**
+     * @brief 构造函数。
+     * @param io_context Boost.Asio的io_context，是所有I/O操作的中心。
+     * @param port 服务器要监听的端口号。
+     */
+    CServer(io_context& io_context, short port);
+    ~CServer();
+
+    /**
+     * @brief 当一个会话关闭时，从服务器的会话列表中安全地移除它。
+     * @param uuid 要移除的会话的唯一标识符。
+     */
+    void ClearSession(const std::string& uuid);
+
+    /**
+     * @brief 启动心跳检测定时器。
+     * @param check_interval_seconds 定时器触发间隔（秒）。
+     */
+    void StartHeartbeatCheck(int check_interval_seconds = 15);
+
+private:
+    // 开始一个异步接受连接的操作
+    void DoAccept();
+    // 处理一个新接受的连接的回调函数
+    void HandleAccept(std::shared_ptr<CSession> session, const boost::system::error_code& error);
+    // 定期检查所有会话的心跳
+    void CheckHeartbeat();
+
+    io_context& _io_context; // io_context的引用，由外部（如main函数）传入和管理
+    tcp::acceptor _acceptor; // 接受器，用于监听和接受新的TCP连接
+
+    // 存储所有活动会话的map。
+    // key是CSession的UUID，value是CSession的共享指针。
+    std::map<std::string, std::shared_ptr<CSession>> _sessions;
+    
+    // 互斥锁，用于保护对_sessions map的并发访问。
+    std::mutex _sessions_mutex;
+
+    // 心跳检测定时器
+    steady_timer _heartbeat_timer;
+    int _heartbeat_interval;
+};
+#pragma once
+#include <boost/asio.hpp>
+#include <boost/uuid/uuid.hpp>
+#include <boost/uuid/uuid_generators.hpp>
+#include <boost/uuid/uuid_io.hpp>
+#include <memory>
+#include <string>
+#include <queue>
+#include <mutex>
+#include <chrono> // 用于心跳机制
+#include "../network/Message.h"
+
+// 前向声明 CServer，避免循环依赖
+class CServer;
+
+using namespace boost::asio;
+using ip::tcp;
+
+class CSession : public std::enable_shared_from_this<CSession>
+{
+public:
+    CSession(io_context& io_context, CServer* server);
+    ~CSession();
+
+    // 获取与此会話关联的io_context
+    io_context& GetIoContext();
+    // 获取与此会話关联的socket
+    tcp::socket& GetSocket();
+    // 获取此会話的唯一标识符UUID
+    std::string GetUuid() const;
+    // 启动会話，开始异步读取数据
+    void Start();
+    // 关闭会話，关闭socket并通知Server清理资源
+    void Close();
+
+    /**
+     * @brief 向客户端异步发送数据。
+     * @param msg_id 消息ID。
+     * @param data 要发送的字符串数据。
+     */
+    void Send(uint16_t msg_id, const std::string& data);
+
+    // --- 心跳机制 ---
+    /**
+     * @brief 更新会话的最后活跃时间。
+     * 在每次成功收到客户端数据时调用。
+     */
+    void HeartBeat();
+
+    /**
+     * @brief 检查会话是否仍然存活。
+     * @param timeout_seconds 超时秒数。
+     * @return 如果在超时时间内有过活动，则返回true；否则返回false。
+     */
+    bool IsAlive(int timeout_seconds = 60) const;
+
+    // --- 用户信息 ---
+    /**
+     * @brief 设置该会话关联的用户名。
+     * @param username 登录的用户名。
+     */
+    void SetUsername(const std::string& username);
+
+    /**
+     * @brief 获取该会话关联的用户名。
+     * @return 如果已登录则返回用户名，否则返回空字符串。
+     */
+    const std::string& GetUsername() const;
+
+    /**
+     * @brief 检查会话是否已经登录。
+     * @return 如果已登录则返回true，否则返回false。
+     */
+    bool IsLoggedIn() const;
+
+private:
+    // --- 异步读取逻辑 ---
+    void DoReadHeader();
+    void HandleReadHeader(const boost::system::error_code& error, size_t bytes_transferred);
+    void DoReadBody();
+    void HandleReadBody(const boost::system::error_code& error, size_t bytes_transferred);
+
+    // --- 异步发送逻辑 ---
+    void DoWrite();
+    void HandleWrite(const boost::system::error_code& error, size_t bytes_transferred);
+
+    io_context& _io_context;
+    tcp::socket _socket;
+    CServer* _server;
+    std::string _uuid;
+    bool _is_closed;
+
+    // --- 用户状态 ---
+    std::string _username;
+    bool _is_logged_in;
+
+    // --- 接收数据相关 ---
+    MsgHeader _recv_header;
+    std::vector<char> _recv_body_buffer;
+
+    // --- 发送数据相关 ---
+    std::deque<MessagePtr> _send_queue; 
+    std::mutex _send_mutex;
+
+    // --- 心跳机制相关 ---
+    std::chrono::steady_clock::time_point _last_active_time;
+};
+#pragma once
+#include "../network/Message.h"
+#include <functional>
+#include <unordered_map>
+#include <memory>
+
+// 前向声明 CSession 类，避免头文件循环依赖。
+// 在这里我们只需要 CSession 的指针类型，不需要它的完整定义。
+class CSession; 
+
+// 使用类型别名定义会话指针，方便使用。
+using SessionPtr = std::shared_ptr<CSession>;
+
+// 定义消息处理函数的类型。
+// 这是一个 std::function 对象，可以包装任何可调用对象（如普通函数、lambda表达式、成员函数等）。
+// 它接受一个会话指针、一个指向消息体数据的常量指针和消息体的长度作为参数。
+// using MsgHandler = std::function<void(SessionPtr, const char*, int)>;
+
+/**
+ * @class LogicSystem
+ * @brief 业务逻辑系统，负责分发和处理消息。
+ *
+ * 该类作为网络层和具体业务逻辑之间的桥梁。
+ * 它维护一个从消息ID到处理函数的映射表。
+ * 当网络层（CSession）收到一个完整的消息后，会将其投递到本系统。
+ * 本系统根据消息ID查找并调用对应的处理函数，从而执行具体的业务逻辑。
+ * 这种设计使得网络IO与业务逻辑完全解耦，便于扩展和维护。
+ */
+class LogicSystem {
+public:
+    // 为消息处理函数定义一个清晰的类型别名
+    using MsgHandler = std::function<void(SessionPtr, const char*, int)>;
+
+    ~LogicSystem();
+
+    /**
+     * @brief 注册消息处理函数。
+     * @param msg_id 要处理的消息ID。
+     * @param handler 用于处理该消息的函数。
+     */
+    void RegisterHandler(uint16_t msg_id, MsgHandler handler);
+
+    /**
+     * @brief 投递逻辑消息。
+     * 当CSession收到一个消息后，会调用此函数。
+     * @param msg_id 消息的ID。
+     * @param session 收到该消息的会话。
+     * @param body_data 指向消息体数据的指针。
+     * @param body_len 消息体的长度。
+     */
+    void PostLogicMessage(uint16_t msg_id, SessionPtr session, const char* body_data, int body_len);
+
+private:
+    // 存储消息ID到其处理函数的映射表。
+    // 使用 std::unordered_map 是因为它提供了平均O(1)的快速查找性能。
+    std::unordered_map<uint16_t, MsgHandler> _handlers;
+};
+#pragma once
+#include "LogicSystem.h"
+
+/**
+ * @class MsgHandler
+ * @brief 负责注册所有服务器端的消息处理函数。
+ *
+ * 这种设计的目的是将消息注册的逻辑与服务器的主流程（main.cpp）分离，
+ * 使得消息处理部分可以独立地进行扩展和维护，提高了代码的模块化和可读性。
+ * 当需要添加新的消息处理时，只需要修改这个类的 RegisterHandlers 方法即可。
+ */
+class MsgHandler {
+public:
+    /**
+     * @brief 向LogicSystem注册所有的消息处理回调函数。
+     * @param logicSystem 对业务逻辑系统的引用。
+     */
+    static void RegisterHandlers(LogicSystem& logicSystem);
+};
+#pragma once
+#include <string>
+#include <unordered_map>
+#include <mutex>
+#include <memory>
+#include <vector>
+#include "CSession.h"
+
+// 使用前向声明替代头文件包含，减少编译依赖
+class CSession;
+using SessionPtr = std::shared_ptr<CSession>;
+
+/**
+ * @class UserManager
+ * @brief 管理所有在线用户的单例类。
+ *
+ * 负责处理用户的登录、登出，并维护一个在线用户列表。
+ * 提供向所有用户或特定用户发送消息的功能。
+ * 所有公共方法都设计为线程安全的。
+ */
+class UserManager {
+public:
+    // 禁止拷贝和赋值
+    UserManager(const UserManager&) = delete;
+    UserManager& operator=(const UserManager&) = delete;
+
+    // 获取单例实例
+    static UserManager& GetInstance() {
+        static UserManager instance;
+        return instance;
+    }
+
+    /**
+     * @brief 添加一个新用户到在线列表。
+     * @param username 用户的唯一标识符。
+     * @param session 指向该用户会话的共享指针。
+     * @return 如果成功添加返回true，如果用户已存在则返回false。
+     */
+    bool AddUser(const std::string& username, SessionPtr session);
+
+    /**
+     * @brief 从在线列表中移除一个用户。
+     * @param username 要移除的用户的标识符。
+     */
+    void RemoveUser(const std::string& username);
+
+    /**
+     * @brief 根据用户名查找用户的会话。
+     * @param username 要查找的用户的标识符。
+     * @return 如果找到，返回指向该用户会话的共享指针；否则返回nullptr。
+     */
+    SessionPtr GetUserSession(const std::string& username);
+
+    /**
+     * @brief 向所有在线用户广播消息。
+     * @param msg_id 消息ID。
+     * @param data 要广播的消息内容。
+     * @param exclude_username (可选) 广播时需要排除的用户名。
+     */
+    void BroadcastMessage(uint16_t msg_id, const std::string& data, const std::string& exclude_username = "");
+
+    /**
+     * @brief 获取所有在线用户的用户名列表。
+     * @return 一个包含所有用户名的vector。
+     */
+    std::vector<std::string> GetOnlineUsers() const;
+
+private:
+    // 私有构造函数，确保单例
+    UserManager() = default;
+    ~UserManager() = default;
+
+    // 存储在线用户，key为用户名，value为会话指针
+    std::unordered_map<std::string, SessionPtr> _online_users;
+    // 读写锁，用于保护_online_users的并发访问
+    // 在这里使用互斥锁简化实现，但在高读写比场景下，读写锁更优
+    mutable std::mutex _mutex;
+};
+#pragma once
+#include "../utils/Constants.h"
+#include <vector>
+#include <memory>
+#include <cstring>
+
+// 消息头结构体
+// 使用 #pragma pack(push, 1) 是为了告诉编译器，结构体内的成员要按1字节对齐。
+// 这可以确保结构体在内存中是紧凑的，没有因为编译器的优化而插入填充字节。
+// 这对于网络编程至关重要，因为它保证了发送方和接收方对数据包大小的理解是一致的。
+#pragma pack(push, 1)
+struct MsgHeader {
+    uint16_t msg_id;   // 消息ID (2字节)
+    uint16_t body_len; // 消息体长度 (2字节)
+};
+#pragma pack(pop) // 恢复默认的对齐方式
+
+// 完整的消息结构体
+struct Message {
+    MsgHeader header;           // 消息头
+    std::vector<char> body;     // 消息体，使用 std::vector<char> 灵活存储二进制数据
+
+    // 默认构造函数
+    Message() : header{0, 0} {}
+
+    // 带参数的构造函数
+    Message(uint16_t msg_id, uint16_t body_len, const char* body_data = nullptr) {
+        header.msg_id = msg_id;
+        header.body_len = body_len;
+        
+        if (body_data != nullptr && body_len > 0) {
+            body.resize(body_len);
+            std::memcpy(body.data(), body_data, body_len);
+        }
+    }
+
+    // 辅助函数，方便地获取整个消息的总长度（头 + 体）
+    size_t TotalLength() const {
+        return MSG_HEADER_TOTAL_LEN + body.size();
+    }
+};
+
+using MessagePtr = std::shared_ptr<Message>;
+#pragma once
+#include <queue>
+#include <mutex>
+#include <condition_variable>
+
+/**
+ * @brief 线程安全的队列（生产者-消费者模型）
+ * 
+ * 使用 std::mutex 保证多线程对队列的安全访问，
+ * 使用 std::condition_variable 实现阻塞等待（适合任务队列、线程池等场景）。
+ * 
+ * 模板参数：
+ *   T - 队列中存放的数据类型（例如 std::function<void()> 用于线程池的任务）。
+ */
+template<typename T>
+class SafeQueue {
+public:
+    /**
+     * @brief 向队列中推入一个任务（生产者）
+     * @param task 要加入队列的元素
+     * 
+     * 这里使用 std::lock_guard 自动加锁解锁，
+     * 确保 push 操作在多线程下不会出现竞争条件。
+     * 
+     * push 后调用 notify_one()，唤醒一个正在等待 pop() 的消费者线程。
+     */
+    void push(T task) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _queue.push(std::move(task)); // 使用 std::move 避免不必要的拷贝
+        _cond.notify_one();           // 通知一个等待中的线程
+    }
+
+    /**
+     * @brief 从队列中取出一个任务（消费者）
+     * @return 返回队列中的一个元素
+     * 
+     * 如果队列为空，会阻塞等待，直到有新的元素被 push()。
+     * 使用 condition_variable::wait 来避免忙等。
+     */
+    T pop() {
+        std::unique_lock<std::mutex> lock(_mutex);
+        // 如果队列为空，则阻塞等待，直到 _cond 被 notify
+        _cond.wait(lock, [this] { return !_queue.empty(); });
+        // 取出队列头元素
+        T task = std::move(_queue.front());
+        _queue.pop();
+        return task;
+    }
+
+    /**
+     * @brief 判断队列是否为空
+     * @return true 表示队列为空，false 表示队列中有数据
+     * 
+     * 注意：即使返回 false，也不能保证随后的 pop() 一定不会阻塞，
+     * 因为队列状态可能在函数返回后立刻被其他线程修改。
+     */
+    bool empty() {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _queue.empty();
+    }
+
+private:
+    std::queue<T> _queue;              // 实际存放数据的标准队列
+    std::mutex _mutex;                 // 互斥锁，保证多线程安全访问
+    std::condition_variable _cond;     // 条件变量，用于线程同步（等待和唤醒）
+};
+#pragma once
+#include <vector>
+#include <thread>
+#include <functional>
+#include "../network/SafeQueue.h"
+#include "../core/CSession.h"
+#include "../network/Message.h"
+
+// 前向声明 LogicSystem，避免循环依赖
+class LogicSystem;
+
+// 定义任务结构体
+// 这个结构体包装了需要业务逻辑线程处理的所有信息
+struct Task {
+    std::shared_ptr<CSession> session; // 哪个会话发来的任务
+    MessagePtr request;                // 任务的具体内容
+};
+
+class ThreadPool {
+public:
+    // 禁止拷贝和移动
+    ThreadPool(const ThreadPool&) = delete;
+    ThreadPool& operator=(const ThreadPool&) = delete;
+
+    // 获取线程池单例
+    static ThreadPool& getInstance() {
+        static ThreadPool instance;
+        return instance;
+    }
+
+    // 启动线程池
+    void Start(unsigned int numThreads, LogicSystem* logicSystem) {
+        _logicSystem = logicSystem;
+        for (unsigned int i = 0; i < numThreads; ++i) {
+            // 创建工作线程，每个线程都运行 WorkerThread 函数
+            _workers.emplace_back(&ThreadPool::WorkerThread, this);
+        }
+    }
+
+    // 停止线程池
+    void Stop() {
+        // 向任务队列中放入足够多的空任务，以唤醒所有等待的线程
+        for (size_t i = 0; i < _workers.size(); ++i) {
+            PostTask(Task{nullptr, nullptr});
+        }
+
+        // 等待所有工作线程执行完毕
+        for (auto& worker : _workers) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    }
+
+    // 向线程池提交任务
+    void PostTask(Task task) {
+        _taskQueue.push(std::move(task));
+    }
+
+private:
+    // 私有构造函数，确保单例模式
+    ThreadPool() = default;
+    ~ThreadPool() {
+        // 在析构时确保线程池已停止
+        if (!_workers.empty()) {
+            Stop();
+        }
+    }
+
+    // 工作线程的执行函数
+    void WorkerThread();
+
+    std::vector<std::thread> _workers; // 存储所有工作线程
+    SafeQueue<Task> _taskQueue;        // 线程安全的任务队列
+    LogicSystem* _logicSystem;         // 指向业务逻辑系统
+};
+#pragma once
+
+#include <string>
+#include <cstdint>
+
+// 全局常量定义
+
+const short SERVER_PORT = 8080; // 服务器端口号
+
+const size_t MSG_HEADER_ID_LEN = 2; // 消息头ID长度,2字节
+const size_t MSG_HEADER_DATA_LEN = 2; // 消息头中的消息体的长度，2字节
+const size_t MSG_HEADER_TOTAL_LEN = MSG_HEADER_ID_LEN + MSG_HEADER_DATA_LEN; // 消息头总长度
+
+enum MSG_IDS : uint16_t{
+    // --- 客户端请求 ---
+    MSG_ID_LOGIN_REQ = 1001,      // 登录请求
+    MSG_ID_HEARTBEAT_REQ = 1002,  // 心跳请求
+    MSG_ID_BROADCAST_CHAT_REQ = 1003, // 广播聊天请求
+    MSG_ID_PRIVATE_CHAT_REQ = 1004,   // 私聊请求
+    MSG_ID_GET_USER_LIST_REQ = 1005,  // 获取在线用户列表请求
+
+    // --- 服务器响应/通知 ---
+    MSG_ID_LOGIN_RSP = 2001,     // 登录响应
+    MSG_ID_HEARTBEAT_RSP = 2002, // 心跳响应
+    MSG_ID_BROADCAST_CHAT_NTF = 2003, // 广播聊天通知
+    MSG_ID_PRIVATE_CHAT_RSP = 2004,   // 私聊响应
+    MSG_ID_PRIVATE_CHAT_NTF = 2005,   // 私聊通知
+    MSG_ID_GET_USER_LIST_RSP = 2006,  // 获取在线用户列表响应
+    MSG_ID_USER_LOGIN_NTF = 2007,     // 用户上线通知
+    MSG_ID_USER_LOGOUT_NTF = 2008,    // 用户下线通知
+};
+// 文件路径: include/utils/MessageDef.h
+
+#pragma once
+#include <cstdint>
+
+// 使用1字节对齐，这对于网络数据包至关重要，确保发送和接收端对数据大小的理解一致
+#pragma pack(push, 1)
+
+// 登录请求结构体
+struct LoginRequest {
+    char username[32];
+    char password[32];
+};
+
+// 登录响应结构体
+struct LoginResponse {
+    int result; // 0代表成功，其他代表失败
+};
+
+// 你可以在这里继续添加其他消息的结构体定义...
+
+// --- 聊天消息 ---
+
+// 广播聊天请求 (C -> S)
+struct BroadcastChatRequest {
+    char content[256];
+};
+
+// 广播聊天通知 (S -> C)
+struct BroadcastChatNotify {
+    char sender_name[32];
+    char content[256];
+};
+
+// 私聊请求 (C -> S)
+struct PrivateChatRequest {
+    char target_name[32];
+    char content[256];
+};
+
+// 私聊响应 (S -> C)
+struct PrivateChatResponse {
+    int result; // 0=成功, 1=对方不在线
+};
+
+// 私聊通知 (S -> C)
+struct PrivateChatNotify {
+    char sender_name[32];
+    char content[256];
+};
+
+// --- 用户管理 ---
+
+// 获取在线用户列表响应 (S -> C)
+// 使用一个较大的缓冲区来存储用逗号分隔的用户名列表
+struct GetUserListResponse {
+    char user_list[1024]; 
+};
+
+// 用户上线通知 (S -> C)
+struct UserLoginNotify {
+    char username[32];
+};
+
+// 用户下线通知 (S -> C)
+struct UserLogoutNotify {
+    char username[32];
+};
+
+#pragma pack(pop) // 恢复默认的对齐方式
+#include "../../include/core/CServer.h"
+#include <iostream>
+
+/**
+ * @brief CServer的构造函数。
+ * @param io_context Asio的I/O上下文。
+ * @param port 服务器监听的端口。
+ */
+CServer::CServer(io_context& io_context, short port)
+    : _io_context(io_context),
+      // 初始化acceptor，使其监听在指定端口的IPv4地址上
+      _acceptor(io_context, tcp::endpoint(tcp::v4(), port)),
+      _heartbeat_timer(io_context) { // 初始化定时器
+    std::cout << "Server started on port " << port << std::endl;
+    // 开始接受第一个连接
+    DoAccept();
+}
+
+CServer::~CServer() {
+    // 1. 停止接受新连接
+    _acceptor.close();
+
+    // 2. 取消心跳定时器，防止其回调在对象销毁后触发
+    _heartbeat_timer.cancel();
+
+    std::cout << "Server destructed" << std::endl;
+}
+
+/**
+ * @brief 从会话管理器中移除一个指定的会话。
+ * @param uuid 要移除的会话的UUID。
+ */
+void CServer::ClearSession(const std::string& uuid) {
+    // 使用 lock_guard 来自动管理互斥锁的加锁和解锁，确保线程安全
+    std::lock_guard<std::mutex> lock(_sessions_mutex);
+    _sessions.erase(uuid);
+    std::cout << "Session cleared: " << uuid << ", current sessions: " << _sessions.size() << std::endl;
+}
+
+/**
+ * @brief 启动心跳检测。
+ * @param check_interval_seconds 检查间隔（秒）。
+ */
+void CServer::StartHeartbeatCheck(int check_interval_seconds) {
+    _heartbeat_interval = check_interval_seconds;
+    std::cout << "Heartbeat check started with interval: " << _heartbeat_interval << " seconds." << std::endl;
+    
+    // 设置定时器的首次到期时间
+    _heartbeat_timer.expires_after(std::chrono::seconds(_heartbeat_interval));
+    
+    // 异步等待定时器到期，到期后调用 CheckHeartbeat
+    _heartbeat_timer.async_wait([this](const boost::system::error_code& ec) {
+        if (!ec) {
+            CheckHeartbeat();
+        }
+    });
+}
+
+/**
+ * @brief 启动一个异步接受操作。
+ */
+void CServer::DoAccept() {
+    // 创建一个新的CSession对象来准备接收下一个连接。
+    auto new_session = std::make_shared<CSession>(_io_context, this);
+    
+    // 调用acceptor的async_accept方法，开始异步等待新连接。
+    _acceptor.async_accept(new_session->GetSocket(),
+        [this, new_session](const boost::system::error_code& error) {
+            HandleAccept(new_session, error);
+        });
+}
+
+/**
+ * @brief 处理异步接受操作完成后的结果。
+ * @param session 为这个新连接创建的会话对象。
+ * @param error 操作的错误码。
+ */
+void CServer::HandleAccept(std::shared_ptr<CSession> session, const boost::system::error_code& error) {
+    if (!error) {
+        session->Start();
+        std::lock_guard<std::mutex> lock(_sessions_mutex);
+        _sessions.emplace(session->GetUuid(), session);
+        std::cout << "Accepted new connection, uuid: " << session->GetUuid() << ", total sessions: " << _sessions.size() << std::endl;
+    } else {
+        std::cerr << "Accept error: " << error.message() << std::endl;
+    }
+    DoAccept();
+}
+
+/**
+ * @brief 检查所有会话的心跳。
+ */
+void CServer::CheckHeartbeat() {
+    std::cout << "Checking heartbeats..." << std::endl;
+    std::vector<std::string> timeout_sessions;
+
+    // 遍历所有会话，找出超时的
+    {
+        std::lock_guard<std::mutex> lock(_sessions_mutex);
+        for (const auto& pair : _sessions) {
+            // 假设超时时间为心跳间隔的两倍
+            if (!pair.second->IsAlive(_heartbeat_interval * 2)) {
+                timeout_sessions.push_back(pair.first);
+            }
+        }
+    }
+
+    // 关闭所有超时的会话
+    for (const auto& uuid : timeout_sessions) {
+        std::lock_guard<std::mutex> lock(_sessions_mutex);
+        auto it = _sessions.find(uuid);
+        if (it != _sessions.end()) {
+            std::cout << "Session timeout, closing: " << uuid << std::endl;
+            it->second->Close(); // Close会调用ClearSession来移除
+        }
+    }
+
+    // 重新设置定时器，形成循环
+    _heartbeat_timer.expires_after(std::chrono::seconds(_heartbeat_interval));
+    _heartbeat_timer.async_wait([this](const boost::system::error_code& ec) {
+        if (!ec) {
+            CheckHeartbeat();
+        }
+    });
+}
+#include "../../include/core/CSession.h"
+#include "../../include/core/CServer.h"
+#include "../../include/thread/ThreadPool.h"
+#include "../../include/core/UserManager.h" // 引入UserManager
+#include "../../include/utils/MessageDef.h" // 引入消息定义
+#include <iostream>
+#include <utility>
+
+CSession::CSession(io_context& io_context, CServer* server)
+    : _io_context(io_context), 
+      _socket(io_context), 
+      _server(server), 
+      _is_closed(false),
+      _is_logged_in(false) { // 初始化登录状态
+    // 使用 UUID 生成一个唯一的会话 ID
+    boost::uuids::uuid uuid = boost::uuids::random_generator()();
+    _uuid = boost::uuids::to_string(uuid);
+    // 初始化心跳时间
+    HeartBeat();
+}
+
+CSession::~CSession() {
+    // 析构时输出会话的 UUID
+    std::cout << "Session destructed, uuid: " << _uuid << std::endl;
+}
+
+io_context& CSession::GetIoContext() {
+    return _io_context; // 返回 io_context 供异步操作使用
+}
+
+tcp::socket& CSession::GetSocket() {
+    return _socket; // 返回 socket 供读取和写入操作使用
+}
+
+std::string CSession::GetUuid() const {
+    return _uuid; // 获取会话的 UUID
+}
+
+void CSession::Start() {
+    // 启动会话时输出日志，并开始读取消息头
+    std::cout << "New session started, uuid: " << _uuid << std::endl;
+    HeartBeat(); // 初始化心跳时间
+    DoReadHeader(); // 开始读取消息头
+}
+
+void CSession::Close() {
+    if (_is_closed) return; // 如果已经关闭，则不再处理
+    _is_closed = true;
+
+    // 如果用户已经登录，则执行登出逻辑
+    if (_is_logged_in) {
+        // 1. 从UserManager中移除该用户
+        UserManager::GetInstance().RemoveUser(_username);
+
+        // 2. 广播用户下线通知
+        UserLogoutNotify ntf;
+        strncpy_s(ntf.username, sizeof(ntf.username), _username.c_str(), _TRUNCATE);
+        UserManager::GetInstance().BroadcastMessage(MSG_ID_USER_LOGOUT_NTF, 
+            std::string(reinterpret_cast<const char*>(&ntf), sizeof(ntf)),
+            _username); // 广播给除自己外的所有人
+        
+        std::cout << "User logged out: " << _username << std::endl;
+    }
+
+    _socket.close(); // 关闭 socket 连接
+    _server->ClearSession(_uuid); // 通知服务器清除该会話
+}
+
+void CSession::Send(uint16_t msg_id, const std::string& data) {
+    auto msg = std::make_shared<Message>();
+    msg->header.msg_id = msg_id;
+    msg->header.body_len = static_cast<uint16_t>(data.length());
+    msg->body.assign(data.begin(), data.end());
+
+    // 使用 post 将后续的发送逻辑调度到 io_context 线程中执行
+    // shared_from_this() 确保在 lambda 执行时 CSession 对象仍然存活
+    auto self = shared_from_this();
+    post(_io_context, [this, self, msg]() {
+        std::lock_guard<std::mutex> lock(_send_mutex);
+        bool write_in_progress = !_send_queue.empty();
+        _send_queue.push_back(msg);
+
+        if (!write_in_progress) {
+            // 现在 DoWrite() 是在 io_context 线程中被安全调用的
+            DoWrite();
+        }
+    });
+}
+
+void CSession::DoReadHeader() {
+    // 异步读取消息头
+    auto self = shared_from_this(); // 保持 shared_ptr，避免析构时对象被销毁
+    async_read(_socket, buffer(&_recv_header, MSG_HEADER_TOTAL_LEN),
+        [this, self](const boost::system::error_code& error, size_t bytes_transferred) {
+            HandleReadHeader(error, bytes_transferred); // 读取完消息头后处理
+        });
+}
+
+void CSession::HandleReadHeader(const boost::system::error_code& error, size_t bytes_transferred) {
+    if (error || bytes_transferred != MSG_HEADER_TOTAL_LEN) {
+        // 如果读取错误或读取的字节数不匹配，则关闭会话
+        if (error != boost::asio::error::eof) {
+            std::cerr << "HandleReadHeader error: " << error.message() << std::endl;
+        }
+        Close(); // 关闭会话
+        return;
+    }
+
+    // 收到数据，更新心跳
+    HeartBeat();
+
+    // 将网络字节序（大端）转换为主机字节序（小端）
+    _recv_header.msg_id = ntohs(_recv_header.msg_id);
+    _recv_header.body_len = ntohs(_recv_header.body_len);
+
+    if (_recv_header.body_len > 0) {
+        // 如果消息体有内容，继续读取消息体
+        DoReadBody();
+    } else {
+        // 如果没有消息体，则直接将任务投递给线程池
+        auto task = Task{ shared_from_this(), std::make_shared<Message>(_recv_header.msg_id, 0, nullptr) };
+        ThreadPool::getInstance().PostTask(std::move(task));
+        // 继续读取下一个消息头
+        DoReadHeader();
+    }
+}
+
+void CSession::DoReadBody() {
+    // 根据消息体长度，准备读取消息体数据
+    _recv_body_buffer.resize(_recv_header.body_len);
+    auto self = shared_from_this();
+    async_read(_socket, buffer(_recv_body_buffer.data(), _recv_header.body_len),
+        [this, self](const boost::system::error_code& error, size_t bytes_transferred) {
+            HandleReadBody(error, bytes_transferred); // 读取完消息体后处理
+        });
+}
+
+void CSession::HandleReadBody(const boost::system::error_code& error, size_t bytes_transferred) {
+    if (error || bytes_transferred != _recv_header.body_len) {
+        // 如果读取错误或读取的字节数不匹配，则关闭会话
+        std::cerr << "HandleReadBody error: " << error.message() << std::endl;
+        Close();
+        return;
+    }
+
+    // 收到数据，更新心跳
+    HeartBeat();
+
+    // 将消息体的数据包裹成 MsgNode 任务，并投递到线程池
+    auto task = Task{ shared_from_this(), std::make_shared<Message>(_recv_header.msg_id, _recv_header.body_len, _recv_body_buffer.data()) };
+    ThreadPool::getInstance().PostTask(std::move(task));
+
+    // 继续读取下一个消息头
+    DoReadHeader();
+}
+
+void CSession::DoWrite() {
+    // 异步写数据
+    auto self = shared_from_this();
+    auto& msg_to_send = _send_queue.front();
+
+    // 创建一个在堆上分配的缓冲区，并使用 shared_ptr 管理其生命周期
+    auto send_buffer = std::make_shared<std::vector<char>>(MSG_HEADER_TOTAL_LEN + msg_to_send->body.size());
+    
+    // 准备消息头（网络字节序）
+    MsgHeader header_net = { htons(msg_to_send->header.msg_id), htons(msg_to_send->header.body_len) };
+    
+    // 拷贝消息头和消息体到缓冲区
+    memcpy(send_buffer->data(), &header_net, MSG_HEADER_TOTAL_LEN);
+    memcpy(send_buffer->data() + MSG_HEADER_TOTAL_LEN, msg_to_send->body.data(), msg_to_send->body.size());
+
+    // 异步写入数据到 socket
+    // lambda表达式会捕获 send_buffer (shared_ptr)，确保在异步写操作完成前，缓冲区内存保持有效
+    async_write(_socket, buffer(*send_buffer),
+        [this, self, send_buffer](const boost::system::error_code& error, size_t bytes_transferred) {
+            HandleWrite(error, bytes_transferred); // 写完后处理
+        });
+}
+
+void CSession::HandleWrite(const boost::system::error_code& error, size_t bytes_transferred) {
+    if (error) {
+        // 如果写入出错，则关闭会话
+        std::cerr << "HandleWrite error: " << error.message() << std::endl;
+        Close();
+        return;
+    }
+
+    // 发送队列锁，确保线程安全
+    std::lock_guard<std::mutex> lock(_send_mutex);
+    _send_queue.pop_front(); // 发送完一条消息，从队列中移除
+    if (!_send_queue.empty()) {
+        // 如果队列中还有未发送的消息，继续发送
+        DoWrite();
+    }
+}
+
+// --- 用户信息相关方法 ---
+
+void CSession::SetUsername(const std::string& username) {
+    _username = username;
+    _is_logged_in = true;
+}
+
+const std::string& CSession::GetUsername() const {
+    return _username;
+}
+
+bool CSession::IsLoggedIn() const {
+    return _is_logged_in;
+}
+
+// --- 心跳机制相关方法 ---
+
+void CSession::HeartBeat() {
+    _last_active_time = std::chrono::steady_clock::now();
+}
+
+bool CSession::IsAlive(int timeout_seconds) const {
+    auto now = std::chrono::steady_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::seconds>(now - _last_active_time);
+    return duration.count() < timeout_seconds;
+}
+#include "../../include/core/LogicSystem.h"
+#include <iostream>
+
+
+
+LogicSystem::~LogicSystem() {
+    std::cout << "LogicSystem destructed" << std::endl;
+}
+
+/**
+ * @brief 注册指定消息ID的处理函数。
+ * @param msg_id 消息ID。
+ * @param handler 处理该消息的回调函数。
+ */
+void LogicSystem::RegisterHandler(uint16_t msg_id, MsgHandler handler) {
+    // 检查是否已经为该msg_id注册了处理函数
+    if (_handlers.find(msg_id) != _handlers.end()) {
+        // 如果已经存在，打印一个警告，因为旧的处理函数将被覆盖。
+        std::cout << "Warning: Msg ID " << msg_id << " handler is being replaced." << std::endl;
+    }
+    _handlers[msg_id] = handler; // 注册或更新处理函数
+    std::cout << "Registered handler for Msg ID " << msg_id << std::endl;
+}
+
+/**
+ * @brief 投递消息给对应的处理函数。
+ * @param msg_id 消息ID。
+ * @param session 产生该消息的会话指针。
+ * @param body_data 指向消息体数据的指针。
+ * @param body_len 消息体的长度。
+ */
+void LogicSystem::PostLogicMessage(uint16_t msg_id, SessionPtr session, const char* body_data, int body_len) {
+    auto it = _handlers.find(msg_id);
+    if (it != _handlers.end()) {
+        // 如果找到了对应的处理函数，则调用它
+        // it->second 就是注册的 MsgHandler
+        it->second(session, body_data, body_len);
+    } else {
+        // 如果没有找到处理函数，打印错误日志。
+        // 在实际项目中，这里可能需要更复杂的错误处理逻辑。
+        std::cout << "Error: No handler found for Msg ID " << msg_id << std::endl;
+    }
+}                     
+#include "../../include/core/MsgHandler.h"
+#include "../../include/utils/Constants.h"
+#include "../../include/utils/MessageDef.h"
+#include "../../include/core/UserManager.h"
+#include <iostream>
+#include <vector>
+#include <sstream>
+
+// 引入 CSession 以便在处理函数中使用
+#include "../../include/core/CSession.h"
+
+// 辅助函数：检查会话是否已登录
+static bool CheckLogin(const SessionPtr& session) {
+    if (!session->IsLoggedIn()) {
+        std::cout << "Warning: Received message from non-logged-in session " << session->GetUuid() << std::endl;
+        return false;
+    }
+    return true;
+}
+
+void MsgHandler::RegisterHandlers(LogicSystem& logicSystem) {
+    
+    // 注册登录请求处理函数
+    logicSystem.RegisterHandler(MSG_ID_LOGIN_REQ, [](SessionPtr session, const char* body_data, int body_len) {
+        if (body_len != sizeof(LoginRequest)) {
+            std::cerr << "Login request body length error from session: " << session->GetUuid() << std::endl;
+            return;
+        }
+
+        LoginRequest req;
+        std::memcpy(&req, body_data, sizeof(req));
+        req.username[sizeof(req.username) - 1] = '\0';
+        req.password[sizeof(req.password) - 1] = '\0';
+        std::string username_str(req.username);
+
+        std::cout << "Received login request from " << session->GetUuid() 
+                  << ", Username: " << username_str << std::endl;
+
+        // 简单的登录逻辑：密码为 "123456" 且用户名不为空则成功
+        LoginResponse rsp;
+        if (username_str.empty() || strcmp(req.password, "123456") != 0) {
+            rsp.result = 1; // 1 代表失败
+            session->Send(MSG_ID_LOGIN_RSP, std::string(reinterpret_cast<const char*>(&rsp), sizeof(rsp)));
+            return;
+        }
+
+        // 尝试将用户添加到 UserManager
+        if (!UserManager::GetInstance().AddUser(username_str, session)) {
+            rsp.result = 2; // 2 代表用户已在线
+            session->Send(MSG_ID_LOGIN_RSP, std::string(reinterpret_cast<const char*>(&rsp), sizeof(rsp)));
+            return;
+        }
+
+        // 登录成功
+        session->SetUsername(username_str);
+        rsp.result = 0; // 0 代表成功
+        session->Send(MSG_ID_LOGIN_RSP, std::string(reinterpret_cast<const char*>(&rsp), sizeof(rsp)));
+
+        // 广播用户上线通知
+        UserLoginNotify ntf;
+        strncpy_s(ntf.username, sizeof(ntf.username), username_str.c_str(), _TRUNCATE);
+        UserManager::GetInstance().BroadcastMessage(MSG_ID_USER_LOGIN_NTF, 
+            std::string(reinterpret_cast<const char*>(&ntf), sizeof(ntf)),
+            username_str); // 广播给除自己外的所有人
+    });
+
+    // 注册心跳请求处理函数
+    logicSystem.RegisterHandler(MSG_ID_HEARTBEAT_REQ, [](SessionPtr session, const char* body_data, int body_len) {
+        if (!CheckLogin(session)) return;
+        session->Send(MSG_ID_HEARTBEAT_RSP, "");
+    });
+
+    // 注册广播聊天请求处理函数
+    logicSystem.RegisterHandler(MSG_ID_BROADCAST_CHAT_REQ, [](SessionPtr session, const char* body_data, int body_len) {
+        if (!CheckLogin(session)) return;
+        if (body_len != sizeof(BroadcastChatRequest)) return;
+
+        BroadcastChatRequest req;
+        std::memcpy(&req, body_data, sizeof(req));
+        req.content[sizeof(req.content) - 1] = '\0';
+
+        BroadcastChatNotify ntf;
+        strncpy_s(ntf.sender_name, sizeof(ntf.sender_name), session->GetUsername().c_str(), _TRUNCATE);
+        strncpy_s(ntf.content, sizeof(ntf.content), req.content, _TRUNCATE);
+
+        UserManager::GetInstance().BroadcastMessage(MSG_ID_BROADCAST_CHAT_NTF,
+            std::string(reinterpret_cast<const char*>(&ntf), sizeof(ntf)),
+            session->GetUsername());
+    });
+
+    // 注册私聊请求处理函数
+    logicSystem.RegisterHandler(MSG_ID_PRIVATE_CHAT_REQ, [](SessionPtr session, const char* body_data, int body_len) {
+        if (!CheckLogin(session)) return;
+        if (body_len != sizeof(PrivateChatRequest)) return;
+
+        PrivateChatRequest req;
+        std::memcpy(&req, body_data, sizeof(req));
+        req.target_name[sizeof(req.target_name) - 1] = '\0';
+        req.content[sizeof(req.content) - 1] = '\0';
+        std::string target_name_str(req.target_name);
+
+        SessionPtr target_session = UserManager::GetInstance().GetUserSession(target_name_str);
+        
+        PrivateChatResponse rsp;
+        if (target_session) {
+            // 对方在线，转发消息
+            PrivateChatNotify ntf;
+            strncpy_s(ntf.sender_name, sizeof(ntf.sender_name), session->GetUsername().c_str(), _TRUNCATE);
+            strncpy_s(ntf.content, sizeof(ntf.content), req.content, _TRUNCATE);
+            target_session->Send(MSG_ID_PRIVATE_CHAT_NTF, std::string(reinterpret_cast<const char*>(&ntf), sizeof(ntf)));
+            rsp.result = 0; // 发送成功
+        } else {
+            rsp.result = 1; // 对方不在线
+        }
+        session->Send(MSG_ID_PRIVATE_CHAT_RSP, std::string(reinterpret_cast<const char*>(&rsp), sizeof(rsp)));
+    });
+
+    // 注册获取在线用户列表请求处理函数
+    logicSystem.RegisterHandler(MSG_ID_GET_USER_LIST_REQ, [](SessionPtr session, const char* body_data, int body_len) {
+        if (!CheckLogin(session)) return;
+        
+        auto users = UserManager::GetInstance().GetOnlineUsers();
+        std::stringstream ss;
+        for (size_t i = 0; i < users.size(); ++i) {
+            ss << users[i] << (i == users.size() - 1 ? "" : ",");
+        }
+
+        GetUserListResponse rsp;
+        strncpy_s(rsp.user_list, sizeof(rsp.user_list), ss.str().c_str(), _TRUNCATE);
+        session->Send(MSG_ID_GET_USER_LIST_RSP, std::string(reinterpret_cast<const char*>(&rsp), sizeof(rsp)));
+    });
+}
+#include "../../include/core/UserManager.h"
+
+/**
+ * @brief 添加一个新用户。
+ * 
+ * 使用 std::lock_guard 确保对 _online_users 的访问是线程安全的。
+ * emplace 方法比 insert 更高效，因为它直接在 map 中构造对象，避免了临时对象的创建。
+ */
+bool UserManager::AddUser(const std::string& username, SessionPtr session) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    // 尝试插入新用户，如果用户名已存在则插入失败
+    auto result = _online_users.emplace(username, session);
+    return result.second; // .second 是一个bool值，表示插入是否成功
+}
+
+/**
+ * @brief 移除一个用户。
+ */
+void UserManager::RemoveUser(const std::string& username) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _online_users.erase(username);
+}
+
+/**
+ * @brief 查找用户的会话。
+ */
+SessionPtr UserManager::GetUserSession(const std::string& username) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    auto it = _online_users.find(username);
+    if (it != _online_users.end()) {
+        return it->second; // 返回找到的会话指针
+    }
+    return nullptr; // 未找到用户
+}
+
+/**
+ * @brief 向所有用户广播消息。
+ * 
+ * 为了避免在持有锁的情况下进行网络发送（这可能会阻塞其他线程），
+ * 我们先在锁内复制一份会话列表，然后在锁外进行发送。
+ */
+void UserManager::BroadcastMessage(uint16_t msg_id, const std::string& data, const std::string& exclude_username) {
+    std::vector<SessionPtr> sessions_to_send;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        sessions_to_send.reserve(_online_users.size());
+        for (const auto& pair : _online_users) {
+            if (pair.first != exclude_username) {
+                sessions_to_send.push_back(pair.second);
+            }
+        }
+    }
+
+    // 在锁外进行网络发送
+    for (const auto& session : sessions_to_send) {
+        if (session) {
+            session->Send(msg_id, data);
+        }
+    }
+}
+
+/**
+ * @brief 获取在线用户列表。
+ */
+std::vector<std::string> UserManager::GetOnlineUsers() const {
+    std::vector<std::string> usernames;
+    std::lock_guard<std::mutex> lock(_mutex);
+    usernames.reserve(_online_users.size());
+    for (const auto& pair : _online_users) {
+        usernames.push_back(pair.first);
+    }
+    return usernames;
+}
+#include "../../include/thread/ThreadPool.h"
+#include "../../include/core/LogicSystem.h"
+
+// WorkerThread 是每个工作线程的主循环函数
+void ThreadPool::WorkerThread() {
+    while (true) {
+        // 从任务队列中弹出一个任务，如果队列为空，则线程会在此阻塞等待
+        Task task = _taskQueue.pop();
+
+        // 检查任务是否为空任务（停止信号）
+        // session 和 request 都为 nullptr 是我们定义的停止信号
+        if (task.session == nullptr && task.request == nullptr) {
+            // 收到停止信号，退出循环
+            break;
+        }
+
+        // 确保任务有效
+        if (task.session && task.request) {
+            // 将任务投递给业务逻辑系统进行处理
+            // 访问 task.request 的 header.msg_id 来替代原来的 task.request->msg_id
+            _logicSystem->PostLogicMessage(task.request->header.msg_id, task.session, task.request->body.data(), task.request->body.size());
+        }
+    }
+}

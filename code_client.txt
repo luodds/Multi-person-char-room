@@ -1,0 +1,301 @@
+#include <iostream>
+#include <boost/asio.hpp>
+#include <thread>
+#include <deque>
+#include <mutex>
+#include <memory>
+#include "Message.h" // 包含共享的消息头文件
+#include "Constants.h" // 包含共享的常量头文件
+
+using namespace boost::asio;
+using ip::tcp;
+
+class CClient : public std::enable_shared_from_this<CClient> {
+public:
+    CClient(io_context& ioc) 
+        : _io_context(ioc), 
+          _socket(ioc),
+          _heartbeat_timer(ioc) {}
+
+    // 连接到服务器
+    void Connect(const std::string& host, short port) {
+        auto endpoint = tcp::resolver(_io_context).resolve(host, std::to_string(port));
+        async_connect(_socket, endpoint, [self = shared_from_this()](const boost::system::error_code& ec, const tcp::endpoint& ep) {
+            if (!ec) {
+                std::cout << "Successfully connected to " << ep << std::endl;
+                self->DoReadHeader(); // 连接成功，开始读取数据
+                self->StartHeartbeat(); // 启动心跳
+            } else {
+                std::cerr << "Connection failed: " << ec.message() << std::endl;
+            }
+        });
+    }
+
+    // 关闭连接
+    void Close() {
+        post(_io_context, [self = shared_from_this()]() {
+            self->_heartbeat_timer.cancel();
+            self->_socket.close();
+        });
+    }
+
+    // 发送消息
+    void Send(uint16_t msg_id, const std::string& data) {
+        auto msg = std::make_shared<Message>(msg_id, static_cast<uint16_t>(data.length()), data.c_str());
+        
+        post(_io_context, [self = shared_from_this(), msg]() {
+            std::lock_guard<std::mutex> lock(self->_send_mutex);
+            self->_send_queue.push_back(msg);
+            
+            if (self->_send_queue.size() == 1) {
+                self->DoWrite();
+            }
+        });
+    }
+
+private:
+    // --- 心跳逻辑 ---
+    void StartHeartbeat(int interval_seconds = 15) {
+        _heartbeat_interval = interval_seconds;
+        _heartbeat_timer.expires_after(std::chrono::seconds(_heartbeat_interval));
+        _heartbeat_timer.async_wait([self = shared_from_this()](const boost::system::error_code& ec) {
+            if (!ec) {
+                self->DoHeartbeat();
+            }
+        });
+    }
+
+    void DoHeartbeat() {
+        std::cout << "Sending heartbeat..." << std::endl;
+        Send(MSG_ID_HEARTBEAT, "");
+        
+        // 重新设置定时器
+        _heartbeat_timer.expires_after(std::chrono::seconds(_heartbeat_interval));
+        _heartbeat_timer.async_wait([self = shared_from_this()](const boost::system::error_code& ec) {
+            if (!ec) {
+                self->DoHeartbeat();
+            }
+        });
+    }
+
+    // --- 异步读取逻辑 ---
+    void DoReadHeader() {
+    async_read(_socket, buffer(&_recv_header, MSG_HEADER_TOTAL_LEN),
+        [self = shared_from_this()](const boost::system::error_code& ec, size_t /*bytes*/) {
+            if (!ec) {
+                // --- 修改开始 ---
+                // 将网络字节序转换为主机字节序
+                self->_recv_header.msg_id = ntohs(self->_recv_header.msg_id);
+                self->_recv_header.body_len = ntohs(self->_recv_header.body_len);
+                // --- 修改结束 ---
+
+                if (self->_recv_header.body_len > 0) {
+                    self->DoReadBody();
+                } else {
+                    self->HandleMessage();
+                    self->DoReadHeader();
+                }
+            } else {
+                std::cerr << "Read header failed: " << ec.message() << std::endl;
+                self->Close();
+            }
+        });
+    }
+
+    void DoReadBody() {
+        _recv_body_buffer.resize(_recv_header.body_len);
+        async_read(_socket, buffer(_recv_body_buffer.data(), _recv_header.body_len),
+            [self = shared_from_this()](const boost::system::error_code& ec, size_t /*bytes*/) {
+                if (!ec) {
+                    self->HandleMessage();
+                    self->DoReadHeader();
+                } else {
+                    std::cerr << "Read body failed: " << ec.message() << std::endl;
+                    self->Close();
+                }
+            });
+    }
+
+    // --- 异步写入逻辑 ---
+    void DoWrite() {
+        if (_send_queue.empty()) return;
+
+        auto self = shared_from_this();
+        auto& msg_to_send = _send_queue.front();
+
+        // 为了确保消息头在异步写操作期间保持有效，我们将其分配在堆上，并用 shared_ptr 管理
+        auto header_net = std::make_shared<MsgHeader>();
+        header_net->msg_id = htons(msg_to_send->header.msg_id);
+        header_net->body_len = htons(msg_to_send->header.body_len);
+
+        std::vector<const_buffer> buffers;
+        // 将指向堆上消息头的缓冲区和消息体的缓冲区加入发送序列
+        buffers.push_back(buffer(header_net.get(), MSG_HEADER_TOTAL_LEN));
+        if (msg_to_send->header.body_len > 0) {
+            buffers.push_back(buffer(msg_to_send->body.data(), msg_to_send->header.body_len));
+        }
+
+        // 异步发送数据
+        // lambda通过捕获header_net和msg_to_send的shared_ptr来保证数据在发送完成前都是有效的
+        async_write(_socket, buffers,
+            [self, header_net, msg_to_send](const boost::system::error_code& ec, size_t /*bytes*/) {
+                if (!ec) {
+                    std::lock_guard<std::mutex> lock(self->_send_mutex);
+                    self->_send_queue.pop_front();
+                    if (!self->_send_queue.empty()) {
+                        self->DoWrite();
+                    }
+                }
+                else {
+                    std::cerr << "Write failed: " << ec.message() << std::endl;
+                    self->Close();
+                }
+            });
+    }
+
+    // --- 消息处理 ---
+    void HandleMessage() {
+        switch (_recv_header.msg_id) {
+            case MSG_ID_LOGIN_RSP: {
+                LoginResponse rsp;
+                if (_recv_header.body_len == sizeof(rsp)) {
+                    std::memcpy(&rsp, _recv_body_buffer.data(), sizeof(rsp));
+                    std::cout << "Received Login Response: result = " << rsp.result << std::endl;
+                }
+                break;
+            }
+            case MSG_ID_HEARTBEAT_RSP: {
+                std::cout << "Received Heartbeat Response." << std::endl;
+                break;
+            }
+            default:
+                std::cout << "Received unknown message ID: " << _recv_header.msg_id << std::endl;
+                break;
+        }
+    }
+
+    io_context& _io_context;
+    tcp::socket _socket;
+    steady_timer _heartbeat_timer;
+    int _heartbeat_interval;
+
+    // 接收数据相关
+    MsgHeader _recv_header;
+    std::vector<char> _recv_body_buffer;
+
+    // 发送数据相关
+    std::deque<MessagePtr> _send_queue;
+    std::mutex _send_mutex;
+};
+
+int main() {
+    try {
+        io_context ioc;
+        auto client = std::make_shared<CClient>(ioc);
+
+        client->Connect("127.0.0.1", SERVER_PORT);
+
+        std::thread t([&ioc]() { ioc.run(); });
+
+        std::cout << "Client started. Type 'login' to send a login request, or 'quit' to exit." << std::endl;
+
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line == "quit") {
+                client->Close();
+                break;
+            } else if (line == "login") {
+                LoginRequest req;
+                strcpy_s(req.username, "testuser");
+                strcpy_s(req.password, "123456");
+                client->Send(MSG_ID_LOGIN_REQ, std::string(reinterpret_cast<const char*>(&req), sizeof(req)));
+                std::cout << "Sent login request." << std::endl;
+            }
+        }
+
+        if (t.joinable()) {
+            t.join();
+        }
+
+    } catch (std::exception& e) {
+        std::cerr << "Exception: " << e.what() << std::endl;
+    }
+
+    return 0;
+}
+#pragma once
+
+#include <string>
+#include <cstdint>
+
+// 全局常量定义
+
+const short SERVER_PORT = 8080; // 服务器端口号
+
+const size_t MSG_HEADER_ID_LEN = 2; // 消息头ID长度,2字节
+const size_t MSG_HEADER_DATA_LEN = 2; // 消息头中的消息体的长度，2字节
+const size_t MSG_HEADER_TOTAL_LEN = MSG_HEADER_ID_LEN + MSG_HEADER_DATA_LEN; // 消息头总长度
+
+enum MSG_IDS : uint16_t{
+    // --- 客户端请求 ---
+    MSG_ID_LOGIN_REQ = 1001,      // 登录请求
+    MSG_ID_HEARTBEAT = 1002,  // 心跳请求
+
+    // --- 服务器响应 ---
+    MSG_ID_LOGIN_RSP = 2001,     // 登录响应
+    MSG_ID_HEARTBEAT_RSP = 2002, // 心跳响应
+};
+
+// 示例：登录请求的消息体结构
+struct LoginRequest {
+    char username[32];
+    char password[32];
+};
+
+// 示例：登录响应的消息体结构
+struct LoginResponse {
+    int result; // 0表示成功，其他表示失败
+};
+#pragma once
+#include "Constants.h"
+#include <vector>
+#include <memory>
+#include <cstring>
+
+// 消息头结构体
+// 使用 #pragma pack(push, 1) 是为了告诉编译器，结构体内的成员要按1字节对齐。
+// 这可以确保结构体在内存中是紧凑的，没有因为编译器的优化而插入填充字节。
+// 这对于网络编程至关重要，因为它保证了发送方和接收方对数据包大小的理解是一致的。
+#pragma pack(push, 1)
+struct MsgHeader {
+    uint16_t msg_id;   // 消息ID (2字节)
+    uint16_t body_len; // 消息体长度 (2字节)
+};
+#pragma pack(pop) // 恢复默认的对齐方式
+
+// 完整的消息结构体
+struct Message {
+    MsgHeader header;           // 消息头
+    std::vector<char> body;     // 消息体，使用 std::vector<char> 灵活存储二进制数据
+
+    // 默认构造函数
+    Message() : header{0, 0} {}
+
+    // 带参数的构造函数
+    Message(uint16_t msg_id, uint16_t body_len, const char* body_data = nullptr) {
+        header.msg_id = msg_id;
+        header.body_len = body_len;
+        
+        if (body_data != nullptr && body_len > 0) {
+            body.resize(body_len);
+            std::memcpy(body.data(), body_data, body_len);
+        }
+    }
+
+    // 辅助函数，方便地获取整个消息的总长度（头 + 体）
+    size_t TotalLength() const {
+        return MSG_HEADER_TOTAL_LEN + body.size();
+    }
+};
+
+using MessagePtr = std::shared_ptr<Message>;
